@@ -1,0 +1,171 @@
+name: DAST Security Scan
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Prepare reports
+        run: mkdir -p reports
+
+      - name: Start web application
+        run: |
+          export API_TOKEN=$(python -c \
+            'import secrets; print(secrets.token_hex(32))')
+
+          nohup gunicorn \
+            --bind 127.0.0.1:8000 \
+            --workers 2 \
+            app:app \
+            > reports/server.log 2>&1 &
+
+      - name: Wait for application
+        run: |
+          for attempt in $(seq 1 30); do
+            if curl --silent --fail \
+              http://127.0.0.1:8000/health
+            then
+              echo "Application is ready"
+              exit 0
+            fi
+
+            sleep 2
+          done
+
+          cat reports/server.log
+          exit 1
+
+      - name: Verify application endpoints
+        run: |
+          curl --fail \
+            http://127.0.0.1:8000/
+
+          curl --fail \
+            "http://127.0.0.1:8000/api/search?q=Security"
+
+          STATUS=$(curl --silent \
+            -o /dev/null \
+            -w "%{http_code}" \
+            http://127.0.0.1:8000/api/protected)
+
+          test "$STATUS" = "401"
+
+      - name: Prepare ZAP scan targets
+        run: |
+          cat > reports/targets.txt <<'EOF'
+          http://127.0.0.1:8000/
+          http://127.0.0.1:8000/health
+          http://127.0.0.1:8000/api/search?q=Security
+          http://127.0.0.1:8000/api/protected
+          EOF
+
+      - name: Run OWASP ZAP
+        run: |
+          chmod 777 reports
+
+          set +e
+
+          docker run --rm \
+            --network host \
+            -v "$PWD/reports:/zap/wrk/:rw" \
+            ghcr.io/zaproxy/zaproxy:stable \
+            zap-baseline.py \
+            -t http://127.0.0.1:8000 \
+            -m 1 \
+            -r zap-report.html \
+            -J zap-report.json \
+            -w zap-report.md \
+            -I \
+            -z "-autorun /dev/null"
+
+          RESULT=$?
+
+          set -e
+
+          echo "$RESULT" > reports/zap-exit-code.txt
+
+          test -s reports/zap-report.json
+          test -s reports/zap-report.html
+
+          if [ "$RESULT" -gt 2 ]; then
+            exit "$RESULT"
+          fi
+
+      - name: Generate security summary
+        run: |
+          python - <<'PY'
+          import json
+          from collections import Counter
+
+          with open("reports/zap-report.json") as f:
+              report = json.load(f)
+
+          counts = Counter()
+          findings = []
+
+          for site in report.get("site", []):
+              for alert in site.get("alerts", []):
+                  risk = str(alert.get("riskcode", "0"))
+
+                  level = {
+                      "3": "High",
+                      "2": "Medium",
+                      "1": "Low",
+                      "0": "Informational"
+                  }.get(risk, "Unknown")
+
+                  counts[level] += 1
+
+                  findings.append({
+                      "name": alert.get("name"),
+                      "risk": level,
+                      "description": alert.get("desc"),
+                      "solution": alert.get("solution")
+                  })
+
+          summary = {
+              "scanner": "OWASP ZAP",
+              "high": counts["High"],
+              "medium": counts["Medium"],
+              "low": counts["Low"],
+              "informational": counts["Informational"],
+              "findings": findings
+          }
+
+          with open("reports/dast-summary.json", "w") as f:
+              json.dump(summary, f, indent=2)
+
+          print(json.dumps(summary, indent=2))
+
+          if counts["High"] > 0:
+              raise SystemExit("High-risk findings detected")
+          PY
+
+      - name: Upload DAST reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dast-security-reports
+          path: reports/

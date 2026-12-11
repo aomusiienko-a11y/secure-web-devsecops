@@ -18,6 +18,11 @@ def security_headers(response):
     )
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["Cache-Control"] = "no-store"
+
+    response.headers["Cross-Origin-Resource-Policy"] = (
+        "same-origin"
+    )
+
     return response
 
 
